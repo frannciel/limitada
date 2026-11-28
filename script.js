@@ -32,52 +32,121 @@ const year = document.querySelector("#year");
 if (year) year.textContent = new Date().getFullYear();
 
 const contactForm = document.querySelector("#contact-form");
-const formStatus = document.querySelector("#form-status");
-const topicField = document.querySelector("#topic");
-const attachmentField = document.querySelector("#attachment-field");
-const attachmentInput = document.querySelector("#attachment");
+if (contactForm) setupContactForm();
 
-// Dado demonstrativo: substitua pelo endpoint de um serviço de formulário com suporte a anexos.
-// Exemplo: FormSubmit pode receber arquivos via formulário multipart, sujeito às regras do serviço.
-const FORM_ENDPOINT = "https://formsubmit.co/SEU_EMAIL_REAL";
-const FORM_ENDPOINT_IS_CONFIGURED = !FORM_ENDPOINT.includes("SEU_EMAIL_REAL");
+function setupContactForm() {
+  const formStatus = document.querySelector("#form-status");
+  const topic = document.querySelector("#topic");
+  const attachmentField = document.querySelector("#attachment-field");
+  const attachment = document.querySelector("#attachment");
+  const submit = contactForm.querySelector(".form-submit");
+  const unavailable = "O formulário está indisponível no momento. Recarregue a página ou use o WhatsApp.";
+  let widget;
+  let token;
+  let sending = false;
 
-function updateAttachmentVisibility() {
-  if (!topicField || !attachmentField) return;
-  const selectedOption = topicField.options[topicField.selectedIndex];
-  const selectedText = (selectedOption?.textContent || "").trim().toLocaleLowerCase("pt-BR");
-  const isQuoteRequest = selectedText.includes("pedido de cotação de preços");
-  attachmentField.hidden = !isQuoteRequest;
-  attachmentField.setAttribute("aria-hidden", String(!isQuoteRequest));
-  if (!isQuoteRequest && attachmentInput) attachmentInput.value = "";
-}
+  function status(message, error = false) {
+    formStatus.textContent = message;
+    formStatus.dataset.error = String(error);
+  }
 
-if (topicField) {
-  topicField.addEventListener("change", updateAttachmentVisibility);
-  topicField.addEventListener("input", updateAttachmentVisibility);
-  updateAttachmentVisibility();
-}
+  function updateAttachment() {
+    const canAttach = topic.value === "Pedido de cotação de preços";
+    attachmentField.hidden = !canAttach;
+    attachment.disabled = !canAttach || sending;
+    if (!canAttach) attachment.value = "";
+  }
 
-if (contactForm) {
-  contactForm.addEventListener("submit", (event) => {
-    if (!contactForm.reportValidity()) {
-      event.preventDefault();
+  topic.addEventListener("change", updateAttachment);
+  window.addEventListener("pageshow", updateAttachment);
+  updateAttachment();
+
+  async function loadChallenge() {
+    try {
+      const response = await fetch("/api/contact-config", { signal: AbortSignal.timeout(8000) });
+      if (!response.ok) throw new Error();
+      const { siteKey } = await response.json();
+      const script = document.createElement("script");
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      script.onerror = () => status(unavailable, true);
+      script.onload = () => {
+        try {
+          widget = window.turnstile.render("#contact-challenge", {
+            sitekey: siteKey,
+            action: "contact",
+            size: "flexible",
+            language: "pt-br",
+            "response-field": false,
+            callback(value) {
+              token = value;
+              submit.disabled = sending;
+            },
+            "expired-callback"() {
+              token = undefined;
+              submit.disabled = true;
+            },
+            "error-callback"() {
+              token = undefined;
+              submit.disabled = true;
+              if (!sending) status("Não foi possível concluir a verificação de segurança. Tente novamente ou recarregue a página.", true);
+            },
+          });
+        } catch {
+          status(unavailable, true);
+        }
+      };
+      document.head.append(script);
+    } catch {
+      status(unavailable, true);
+    }
+  }
+
+  contactForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (sending) return;
+    if (!token) {
+      status("Conclua a verificação de segurança antes de enviar.", true);
       return;
     }
-    const file = attachmentInput?.files?.[0];
-    if (file && file.size > 10 * 1024 * 1024) {
-      event.preventDefault();
-      formStatus.textContent = "O arquivo excede 10 MB. Selecione um arquivo menor.";
-      attachmentInput.focus();
+    const file = attachment.files[0];
+    if (file && (file.size === 0 || !/\.(pdf|docx|xlsx)$/i.test(file.name) || file.size > 4_000_000)) {
+      status("Selecione um PDF, DOCX ou XLSX válido de até 4 MB.", true);
+      attachment.focus();
       return;
     }
-    if (!FORM_ENDPOINT_IS_CONFIGURED) {
-      event.preventDefault();
-      formStatus.textContent = "Formulário demonstrativo: antes de receber mensagens e anexos, configure o endpoint e o e-mail real no arquivo script.js. O anexo ainda não foi enviado.";
-      return;
+
+    const data = new FormData(contactForm);
+    if (!file) data.delete("attachment");
+    data.set("token", token);
+    token = undefined;
+    sending = true;
+    const fields = contactForm.querySelectorAll("input, select, textarea");
+    fields.forEach((field) => { field.disabled = true; });
+    submit.disabled = true;
+    status("Enviando solicitação...");
+
+    try {
+      const response = await fetch(contactForm.action, { method: "POST", body: data });
+      if (response.status === 429) {
+        status("Muitas tentativas. Aguarde alguns minutos e tente novamente.", true);
+      } else if (response.status === 413) {
+        status("O anexo deve ter até 4 MB.", true);
+      } else {
+        const { message } = await response.json();
+        if (!message) throw new Error();
+        status(message, !response.ok);
+        if (response.ok) contactForm.reset();
+      }
+    } catch {
+      status("Não foi possível confirmar o envio. Tente novamente em instantes.", true);
+    } finally {
+      sending = false;
+      fields.forEach((field) => { field.disabled = false; });
+      updateAttachment();
+      if (widget !== undefined) window.turnstile.reset(widget);
     }
-    contactForm.action = FORM_ENDPOINT;
-    contactForm.method = "POST";
-    contactForm.enctype = "multipart/form-data";
   });
+
+  loadChallenge();
 }
